@@ -71,6 +71,7 @@ class Camera2SlideshowEngine(private val context: Context) {
     private var supportedAfMode: Int = CameraMetadata.CONTROL_AF_MODE_OFF
     private var supportedAeMode: Int = CameraMetadata.CONTROL_AE_MODE_ON
     private var cachedJpegOrientation: Int = 90
+    private var usePhysicalOutputRouting: Boolean = true
 
     private var pendingCaptureDeferred: CompletableDeferred<Result<CapturedJpegFrame>>? = null
 
@@ -148,7 +149,7 @@ class Camera2SlideshowEngine(private val context: Context) {
             return Result.success(Unit)
         }
 
-        // Optimization: if switching between zoom ratio variants on the exact same backing camera
+        // Fast zoom-ratio switch on the exact same backing camera (e.g. 1x <-> 0.6x Zoom)
         if (cameraDevice != null &&
             currentLens != null &&
             currentLens?.backingCameraId == lens.backingCameraId &&
@@ -162,20 +163,39 @@ class Camera2SlideshowEngine(private val context: Context) {
             }
         }
 
+        val previousLens = currentLens
         closeCameraInternal()
-        return openCameraInternal(lens, preset)
-    }
+        val primaryResult = openCameraInternal(lens, preset, forceDirectPhysicalId = false)
+        if (primaryResult.isSuccess) {
+            return primaryResult
+        }
 
-    suspend fun closeForVideoMode() = cameraMutex.withLock {
-        closeCameraInternal()
+        // OEM/MediaTek fallback: if physical sub-camera routing via parentLogicalId failed,
+        // attempt opening lens.cameraId directly as an independent Camera2 device.
+        if (lens.isPhysicalSubCamera && lens.backingCameraId != lens.cameraId) {
+            closeCameraInternal()
+            val directFallback = openCameraInternal(lens, preset, forceDirectPhysicalId = true)
+            if (directFallback.isSuccess) {
+                return directFallback
+            }
+        }
+
+        // Restore previous working camera so preview never stays dead on OEM-blocked aux IDs
+        if (previousLens != null && previousLens.cameraId != lens.cameraId) {
+            closeCameraInternal()
+            openCameraInternal(previousLens, preset, forceDirectPhysicalId = false)
+        }
+
+        return primaryResult
     }
 
     suspend fun updateQualityPreset(preset: SlideshowQualityPreset): Result<Unit> = cameraMutex.withLock {
         currentPreset = preset
         val lens = currentLens ?: return Result.success(Unit)
         if (cameraDevice == null) return Result.success(Unit)
+        val keepDirectFallback = !usePhysicalOutputRouting
         closeCameraInternal()
-        return openCameraInternal(lens, preset)
+        return openCameraInternal(lens, preset, forceDirectPhysicalId = keepDirectFallback)
     }
 
     fun setMirrorFront(mirror: Boolean) {
@@ -204,19 +224,40 @@ class Camera2SlideshowEngine(private val context: Context) {
         val session = captureSession ?: return Result.failure(IllegalStateException("Capture session not ready"))
         val reader = imageReader ?: return Result.failure(IllegalStateException("JPEG buffer not ready"))
 
-        val deferred = CompletableDeferred<Result<CapturedJpegFrame>>()
-        pendingCaptureDeferred?.cancel()
-        pendingCaptureDeferred = deferred
-
-        val jpegOrientation = cachedJpegOrientation
         val primaryTemplate = if (preferPreviewTemplate) {
             CameraDevice.TEMPLATE_PREVIEW
         } else {
             CameraDevice.TEMPLATE_STILL_CAPTURE
         }
 
-        val captureResult = runCatching {
-            val builder = device.createCaptureRequest(primaryTemplate).apply {
+        val firstAttempt = executeSingleJpegCapture(device, session, reader, lens, primaryTemplate, 2800L)
+        if (firstAttempt.isSuccess) {
+            return firstAttempt
+        }
+
+        val fallbackTemplate = if (primaryTemplate == CameraDevice.TEMPLATE_PREVIEW) {
+            CameraDevice.TEMPLATE_STILL_CAPTURE
+        } else {
+            CameraDevice.TEMPLATE_PREVIEW
+        }
+        return executeSingleJpegCapture(device, session, reader, lens, fallbackTemplate, 2800L)
+    }
+
+    private suspend fun executeSingleJpegCapture(
+        device: CameraDevice,
+        session: CameraCaptureSession,
+        reader: ImageReader,
+        lens: CameraLensInfo,
+        template: Int,
+        timeoutMs: Long
+    ): Result<CapturedJpegFrame> {
+        val deferred = CompletableDeferred<Result<CapturedJpegFrame>>()
+        pendingCaptureDeferred?.cancel()
+        pendingCaptureDeferred = deferred
+
+        val jpegOrientation = cachedJpegOrientation
+        val submitted = runCatching {
+            val builder = device.createCaptureRequest(template).apply {
                 addTarget(reader.surface)
                 applyCommonControls(this, lens)
                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
@@ -225,32 +266,21 @@ class Camera2SlideshowEngine(private val context: Context) {
             session.capture(builder.build(), null, cameraHandler)
         }
 
-        if (captureResult.isFailure) {
-            val fallbackTemplate = if (primaryTemplate == CameraDevice.TEMPLATE_PREVIEW) {
-                CameraDevice.TEMPLATE_STILL_CAPTURE
-            } else {
-                CameraDevice.TEMPLATE_PREVIEW
-            }
-            val fallbackRes = runCatching {
-                val builder = device.createCaptureRequest(fallbackTemplate).apply {
-                    addTarget(reader.surface)
-                    applyCommonControls(this, lens)
-                    set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
-                    set(CaptureRequest.JPEG_QUALITY, currentPreset.jpegQuality.toByte())
-                }
-                session.capture(builder.build(), null, cameraHandler)
-            }
-            if (fallbackRes.isFailure) {
-                pendingCaptureDeferred = null
-                return Result.failure(
-                    fallbackRes.exceptionOrNull() ?: IllegalStateException("Capture request failed")
-                )
-            }
+        if (submitted.isFailure) {
+            pendingCaptureDeferred = null
+            return Result.failure(
+                submitted.exceptionOrNull() ?: IllegalStateException("Capture request failed")
+            )
         }
 
-        return withTimeoutOrNull(4500L) {
+        val result = withTimeoutOrNull(timeoutMs) {
             deferred.await()
-        } ?: Result.failure(IllegalStateException("JPEG frame timeout on camera #${lens.cameraId}"))
+        }
+        if (result == null) {
+            pendingCaptureDeferred = null
+            return Result.failure(IllegalStateException("JPEG frame timeout on camera #${lens.cameraId}"))
+        }
+        return result
     }
 
     fun releaseAll() {
@@ -278,12 +308,14 @@ class Camera2SlideshowEngine(private val context: Context) {
     @SuppressLint("MissingPermission")
     private suspend fun openCameraInternal(
         lens: CameraLensInfo,
-        preset: SlideshowQualityPreset
+        preset: SlideshowQualityPreset,
+        forceDirectPhysicalId: Boolean
     ): Result<Unit> {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
             ?: return Result.failure(IllegalStateException("CameraManager unavailable"))
 
-        val deviceToOpen = lens.backingCameraId
+        val deviceToOpen = if (forceDirectPhysicalId) lens.cameraId else lens.backingCameraId
+        usePhysicalOutputRouting = lens.isPhysicalSubCamera && !forceDirectPhysicalId
         val charIdForCapabilities = if (lens.zoomRatio != 1.0f) lens.backingCameraId else lens.cameraId
 
         val chars = runCatching { manager.getCameraCharacteristics(charIdForCapabilities) }.getOrElse {
@@ -392,7 +424,26 @@ class Camera2SlideshowEngine(private val context: Context) {
             }
         }
 
-        val sessionOk = rebuildSessionOnly()
+        var sessionOk = rebuildSessionOnly()
+        if (!sessionOk && previewSize.width > 640 && previewSizes.isNotEmpty()) {
+            val smallPreview = previewSizes
+                .filter { it.width <= 800 && it.height <= 600 }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+                ?: previewSizes.minByOrNull { it.width.toLong() * it.height.toLong() }
+            if (smallPreview != null && smallPreview != previewSize) {
+                previewSize = smallPreview
+                attachedTextureView?.let { tv ->
+                    if (tv.isAvailable) {
+                        tv.surfaceTexture?.let { st ->
+                            st.setDefaultBufferSize(previewSize.width, previewSize.height)
+                            previewSurface?.release()
+                            previewSurface = Surface(st)
+                        }
+                    }
+                }
+                sessionOk = rebuildSessionOnly()
+            }
+        }
         return if (sessionOk) {
             Result.success(Unit)
         } else {
@@ -404,7 +455,7 @@ class Camera2SlideshowEngine(private val context: Context) {
         val device = cameraDevice ?: return false
         val readerSurface = imageReader?.surface ?: return false
         val lens = currentLens ?: return false
-        val physicalIdForOutput = if (lens.isPhysicalSubCamera && lens.parentLogicalId != null) {
+        val physicalIdForOutput = if (usePhysicalOutputRouting && lens.isPhysicalSubCamera && lens.parentLogicalId != null) {
             lens.cameraId
         } else {
             null
@@ -418,6 +469,27 @@ class Camera2SlideshowEngine(private val context: Context) {
             add(readerSurface)
         }
 
+        var session: CameraCaptureSession? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            session = tryCreateSessionModern(device, surfaces, physicalIdForOutput)
+        }
+
+        // Legacy fallback for quirky LEGACY/LIMITED auxiliary HAL implementations when physical routing is not needed
+        if (session == null && physicalIdForOutput == null) {
+            session = tryCreateSessionLegacy(device, surfaces)
+        }
+
+        if (session == null) return false
+        captureSession = session
+        return updateRepeatingPreview()
+    }
+
+    private suspend fun tryCreateSessionModern(
+        device: CameraDevice,
+        surfaces: List<Surface>,
+        physicalIdForOutput: String?
+    ): CameraCaptureSession? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         val sessionReady = CompletableDeferred<CameraCaptureSession?>()
         val callback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
@@ -428,35 +500,47 @@ class Camera2SlideshowEngine(private val context: Context) {
                 if (!sessionReady.isCompleted) sessionReady.complete(null)
             }
         }
-
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val configs = surfaces.map { surface ->
-                    OutputConfiguration(surface).apply {
-                        if (physicalIdForOutput != null) {
-                            setPhysicalCameraId(physicalIdForOutput)
-                        }
+        val started = runCatching {
+            val configs = surfaces.map { surface ->
+                OutputConfiguration(surface).apply {
+                    if (physicalIdForOutput != null) {
+                        setPhysicalCameraId(physicalIdForOutput)
                     }
                 }
-                device.createCaptureSession(
-                    SessionConfiguration(
-                        SessionConfiguration.SESSION_REGULAR,
-                        configs,
-                        cameraExecutor,
-                        callback
-                    )
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                device.createCaptureSession(surfaces, callback, cameraHandler)
             }
-        }.onFailure {
-            return false
+            device.createCaptureSession(
+                SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    configs,
+                    cameraExecutor,
+                    callback
+                )
+            )
         }
+        if (started.isFailure) return null
+        return withTimeoutOrNull(4500L) { sessionReady.await() }
+    }
 
-        val session = withTimeoutOrNull(4500L) { sessionReady.await() } ?: return false
-        captureSession = session
-        return updateRepeatingPreview()
+    @Suppress("DEPRECATION")
+    private suspend fun tryCreateSessionLegacy(
+        device: CameraDevice,
+        surfaces: List<Surface>
+    ): CameraCaptureSession? {
+        val sessionReady = CompletableDeferred<CameraCaptureSession?>()
+        val callback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (!sessionReady.isCompleted) sessionReady.complete(session)
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                if (!sessionReady.isCompleted) sessionReady.complete(null)
+            }
+        }
+        val started = runCatching {
+            device.createCaptureSession(surfaces, callback, cameraHandler)
+        }
+        if (started.isFailure) return null
+        return withTimeoutOrNull(4500L) { sessionReady.await() }
     }
 
     private fun updateRepeatingPreview(): Boolean {

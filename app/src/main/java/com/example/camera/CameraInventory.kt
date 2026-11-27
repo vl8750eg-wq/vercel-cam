@@ -1,6 +1,8 @@
 package com.example.camera
 
 import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
@@ -8,6 +10,7 @@ import android.os.Build
 import com.example.model.CameraFacing
 import com.example.model.CameraLensInfo
 import java.util.Locale
+import kotlin.math.atan
 import kotlin.math.roundToInt
 
 class CameraInventory(private val context: Context) {
@@ -22,7 +25,7 @@ class CameraInventory(private val context: Context) {
         val logicalInfos = logicalIds.mapNotNull { id ->
             runCatching {
                 val chars = manager.getCameraCharacteristics(id)
-                if (!isBackwardCompatible(chars)) return@mapNotNull null
+                if (!isStreamableCamera(chars)) return@mapNotNull null
                 seenIds.add(id)
                 buildRawCameraDescriptor(
                     cameraId = id,
@@ -36,16 +39,18 @@ class CameraInventory(private val context: Context) {
         }
 
         val physicalSubInfos = mutableListOf<RawCameraDescriptor>()
+        val physicalIdSet = mutableSetOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             for (logicalId in logicalIds) {
                 val chars = runCatching { manager.getCameraCharacteristics(logicalId) }.getOrNull()
                     ?: continue
                 val physicalIds = runCatching { chars.physicalCameraIds }.getOrDefault(emptySet())
+                physicalIdSet.addAll(physicalIds)
                 for (physId in physicalIds) {
                     if (seenIds.contains(physId)) continue
                     runCatching {
                         val physChars = manager.getCameraCharacteristics(physId)
-                        if (!isBackwardCompatible(physChars)) return@runCatching
+                        if (!isStreamableCamera(physChars)) return@runCatching
                         seenIds.add(physId)
                         physicalSubInfos.add(
                             buildRawCameraDescriptor(
@@ -62,27 +67,53 @@ class CameraInventory(private val context: Context) {
             }
         }
 
-        val allRaw = (logicalInfos + physicalSubInfos).toMutableList()
-
-        // Android 11+ fallback: if OEM hides ultra-wide behind CONTROL_ZOOM_RATIO_RANGE (< 1.0f)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val hasStandaloneUw = allRaw.any {
-                it.facing == CameraFacing.BACK && (it.focalLengthMm ?: 99f) < 2.8f
+        // Probe hidden OEM/MediaTek/Qualcomm numeric IDs (0..31, 100..102) not listed in cameraIdList
+        // (common on Infinix, Tecno, Xiaomi, Oppo, Realme where ultra-wide is ID 2/3/4 or 20/21).
+        val hiddenDirectInfos = mutableListOf<RawCameraDescriptor>()
+        val probeCandidates = (0..31).toList() + listOf(100, 101, 102)
+        for (numericId in probeCandidates) {
+            val idStr = numericId.toString()
+            if (seenIds.contains(idStr) || physicalIdSet.contains(idStr)) continue
+            runCatching {
+                val chars = manager.getCameraCharacteristics(idStr)
+                if (!isStreamableCamera(chars)) return@runCatching
+                seenIds.add(idStr)
+                hiddenDirectInfos.add(
+                    buildRawCameraDescriptor(
+                        cameraId = idStr,
+                        backingCameraId = idStr,
+                        chars = chars,
+                        isPhysicalSubCamera = false,
+                        parentLogicalId = null,
+                        zoomRatio = 1.0f
+                    )
+                )
             }
-            val primaryBack = allRaw.firstOrNull { it.facing == CameraFacing.BACK && !it.isPhysicalSubCamera }
-            if (!hasStandaloneUw && primaryBack != null) {
+        }
+
+        val allRaw = (logicalInfos + physicalSubInfos + hiddenDirectInfos).toMutableList()
+
+        // Android 11+ Zoom-Ratio Ultra-Wide (0.5x/0.6x): always expose when the primary back camera
+        // supports CONTROL_ZOOM_RATIO_RANGE < 0.98f, even if another sensor is hidden or restricted.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val primaryBack = allRaw.firstOrNull {
+                it.facing == CameraFacing.BACK && !it.isPhysicalSubCamera
+            }
+            if (primaryBack != null) {
                 runCatching {
                     val chars = manager.getCameraCharacteristics(primaryBack.cameraId)
                     val zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-                    if (zoomRange != null && zoomRange.lower < 0.95f) {
+                    if (zoomRange != null && zoomRange.lower < 0.98f) {
+                        val targetZoom = zoomRange.lower.coerceAtLeast(0.5f)
                         allRaw.add(
                             primaryBack.copy(
                                 cameraId = "${primaryBack.cameraId}_uw_zoom",
                                 backingCameraId = primaryBack.cameraId,
                                 isPhysicalSubCamera = false,
                                 parentLogicalId = null,
-                                zoomRatio = zoomRange.lower,
-                                focalLengthMm = primaryBack.focalLengthMm?.let { it * zoomRange.lower }
+                                zoomRatio = targetZoom,
+                                focalLengthMm = primaryBack.focalLengthMm?.let { it * targetZoom },
+                                fovDegrees = primaryBack.fovDegrees?.let { (it / targetZoom).coerceAtMost(130f) }
                             )
                         )
                     }
@@ -91,15 +122,35 @@ class CameraInventory(private val context: Context) {
         }
 
         val backCameras = allRaw.filter { it.facing == CameraFacing.BACK }
-            .sortedWith(compareBy<RawCameraDescriptor> { it.isPhysicalSubCamera }.thenByDescending { it.megapixelsNumeric })
+            .sortedWith(
+                compareBy<RawCameraDescriptor> { it.isPhysicalSubCamera }
+                    .thenBy { if (it.zoomRatio < 0.98f) 1 else 0 }
+                    .thenByDescending { it.megapixelsNumeric }
+            )
         val frontCameras = allRaw.filter { it.facing == CameraFacing.FRONT }
         val externalCameras = allRaw.filter { it.facing == CameraFacing.EXTERNAL }
 
-        val minBackFocal = backCameras.mapNotNull { it.focalLengthMm }.minOrNull()
-        val maxBackFocal = backCameras.mapNotNull { it.focalLengthMm }.maxOrNull()
+        val minNonMacroBackFocal = backCameras
+            .filter { it.megapixelsNumeric >= 3.5f && it.zoomRatio >= 0.98f }
+            .mapNotNull { it.focalLengthMm }
+            .minOrNull()
+        val maxNonMacroBackFocal = backCameras
+            .filter { it.megapixelsNumeric >= 3.5f && it.zoomRatio >= 0.98f }
+            .mapNotNull { it.focalLengthMm }
+            .maxOrNull()
+
+        val hasDirectUltraWide = backCameras.any { raw ->
+            raw.zoomRatio >= 0.98f && isUltraWideCandidate(raw, minNonMacroBackFocal, maxNonMacroBackFocal)
+        }
 
         val labeledBack = backCameras.mapIndexed { idx, raw ->
-            val (nameEn, nameRu, badge) = classifyBackCamera(raw, idx, backCameras.size, minBackFocal, maxBackFocal)
+            val (nameEn, nameRu, badge) = classifyBackCamera(
+                raw = raw,
+                index = idx,
+                minFocal = minNonMacroBackFocal,
+                maxFocal = maxNonMacroBackFocal,
+                hasDirectUltraWide = hasDirectUltraWide
+            )
             raw.toCameraLensInfo(nameEn, nameRu, badge)
         }
         val labeledFront = frontCameras.mapIndexed { idx, raw ->
@@ -120,8 +171,9 @@ class CameraInventory(private val context: Context) {
         }
 
         val sortedBack = labeledBack.sortedWith(
-            compareBy<CameraLensInfo> { it.isPhysicalSubCamera }
-                .thenBy { if (it.shortBadge == "1x") 0 else 1 }
+            compareBy<CameraLensInfo> { if (it.shortBadge == "1x") 0 else 1 }
+                .thenBy { if (it.shortBadge.startsWith("0.")) 0 else 1 }
+                .thenBy { it.isPhysicalSubCamera }
         )
 
         return buildList {
@@ -131,10 +183,19 @@ class CameraInventory(private val context: Context) {
         }
     }
 
-    private fun isBackwardCompatible(chars: CameraCharacteristics): Boolean {
+    private fun isStreamableCamera(chars: CameraCharacteristics): Boolean {
         val capabilities = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-            ?: return false
-        return capabilities.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)
+        val hasBackward = capabilities?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE) == true
+        val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val hasJpeg = streamMap?.getOutputSizes(ImageFormat.JPEG)?.isNotEmpty() == true
+        val hasPreview = streamMap?.getOutputSizes(SurfaceTexture::class.java)?.isNotEmpty() == true
+        if (hasBackward) {
+            return hasJpeg || hasPreview
+        }
+        // Fallback for OEM hidden aux IDs that omit the capability flag but expose full JPEG+Preview streams
+        val isDepthOnly = capabilities?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT) == true &&
+            capabilities.size == 1
+        return !isDepthOnly && hasJpeg && hasPreview
     }
 
     private fun buildRawCameraDescriptor(
@@ -151,6 +212,13 @@ class CameraInventory(private val context: Context) {
             else -> CameraFacing.BACK
         }
         val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val physicalSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val fovDegrees = if (focal != null && focal > 0f && physicalSize != null && physicalSize.width > 0f) {
+            val rad = 2.0 * atan((physicalSize.width / (2.0 * focal)).toDouble())
+            Math.toDegrees(rad).toFloat()
+        } else {
+            null
+        }
         val pixelArray = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
         val width = pixelArray?.width ?: 0
         val height = pixelArray?.height ?: 0
@@ -170,6 +238,7 @@ class CameraInventory(private val context: Context) {
             backingCameraId = backingCameraId,
             facing = facing,
             focalLengthMm = focal,
+            fovDegrees = fovDegrees,
             pixelWidth = width,
             pixelHeight = height,
             megapixelsNumeric = mp,
@@ -181,12 +250,27 @@ class CameraInventory(private val context: Context) {
         )
     }
 
+    private fun isUltraWideCandidate(
+        raw: RawCameraDescriptor,
+        minFocal: Float?,
+        maxFocal: Float?
+    ): Boolean {
+        if (raw.megapixelsNumeric in 0.1f..3.49f) return false
+        val fov = raw.fovDegrees
+        if (fov != null && fov >= 90f) return true
+        val focal = raw.focalLengthMm ?: return false
+        if (minFocal != null && maxFocal != null && maxFocal - minFocal > 0.6f) {
+            if (focal <= minFocal + 0.25f && focal < 3.0f) return true
+        }
+        return focal < 2.5f && raw.megapixelsNumeric >= 4.0f
+    }
+
     private fun classifyBackCamera(
         raw: RawCameraDescriptor,
         index: Int,
-        totalBack: Int,
         minFocal: Float?,
-        maxFocal: Float?
+        maxFocal: Float?,
+        hasDirectUltraWide: Boolean
     ): Triple<String, String, String> {
         val mpText = if (raw.megapixelsNumeric >= 1f) {
             " ${raw.megapixelsNumeric.roundToInt()}MP"
@@ -194,24 +278,35 @@ class CameraInventory(private val context: Context) {
             ""
         }
 
-        if (raw.zoomRatio < 0.95f) {
+        if (raw.zoomRatio < 0.98f) {
             val zoomBadge = String.format(Locale.US, "%.1fx", raw.zoomRatio)
-            return Triple("Ultra-Wide ($zoomBadge)", "Сверхширокая ($zoomBadge)", zoomBadge)
+            val short = if (hasDirectUltraWide) "$zoomBadge Zoom" else zoomBadge
+            return Triple(
+                "Ultra-Wide ($zoomBadge Zoom)",
+                "Сверхширокая ($zoomBadge зум)",
+                short
+            )
         }
 
-        val focal = raw.focalLengthMm
-        if (totalBack > 1 && focal != null && minFocal != null && maxFocal != null && maxFocal - minFocal > 0.6f) {
-            if (focal <= minFocal + 0.15f && focal < 2.8f) {
-                return Triple("Ultra-Wide 120°$mpText", "Сверхширокая 120°$mpText", "0.6x")
-            }
-            if (focal >= maxFocal - 0.15f && raw.megapixelsNumeric < 5f && index > 0) {
-                return Triple("Macro / Aux$mpText", "Макро / Доп.$mpText", "Aux")
-            }
+        if (raw.megapixelsNumeric in 0.1f..3.49f) {
+            return Triple(
+                "Macro / Aux #${raw.cameraId}$mpText",
+                "Макро / Доп. #${raw.cameraId}$mpText",
+                "Aux ${raw.cameraId}"
+            )
+        }
+
+        if (isUltraWideCandidate(raw, minFocal, maxFocal)) {
+            return Triple("Ultra-Wide$mpText", "Сверхширокая$mpText", "0.6x")
+        }
+
+        val fov = raw.fovDegrees
+        if (fov != null && fov in 10f..45f && index > 0) {
+            return Triple("Telephoto$mpText", "Телеобъектив$mpText", "Tele")
         }
 
         return when {
             index == 0 -> Triple("Main$mpText", "Основная$mpText", "1x")
-            raw.megapixelsNumeric < 3f -> Triple("Aux Sensor #${raw.cameraId}$mpText", "Доп. сенсор #${raw.cameraId}$mpText", "Aux ${raw.cameraId}")
             else -> Triple("Rear #${raw.cameraId}$mpText", "Тыловая #${raw.cameraId}$mpText", "Cam ${raw.cameraId}")
         }
     }
@@ -221,6 +316,7 @@ class CameraInventory(private val context: Context) {
         val backingCameraId: String,
         val facing: CameraFacing,
         val focalLengthMm: Float?,
+        val fovDegrees: Float?,
         val pixelWidth: Int,
         val pixelHeight: Int,
         val megapixelsNumeric: Float,
