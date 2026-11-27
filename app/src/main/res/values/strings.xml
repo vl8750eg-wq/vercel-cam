@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">vercel-cam</string>
+    <string name="notification_channel_id">vercel_cam_live_channel</string>
+    <string name="notification_channel_name">vercel-cam Live Slideshow</string>
+    <string name="notification_title_live">vercel-cam slideshow active</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="permission_camera_rationale">Camera access is required to detect all lenses on your device and send live slideshow frames to Vercel.</string>
+    <string name="permission_grant_button">Grant Camera Access</string>
+    <string name="tab_studio">Studio</string>
+    <string name="tab_vercel">Vercel</string>
+    <string name="tab_lenses">Cameras</string>
+</resources>

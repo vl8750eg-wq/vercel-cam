@@ -1,0 +1,6 @@
+{
+  "name": "vercel-cam",
+  "description": "Multi-camera Android slideshow broadcaster to a free Vercel account with 1s–1h intervals and EN/RU support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

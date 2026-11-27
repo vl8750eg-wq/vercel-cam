@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">vercel-cam</string>
+    <string name="notification_channel_id">vercel_cam_live_channel</string>
+    <string name="notification_channel_name">Слайд-шоу трансляция vercel-cam</string>
+    <string name="notification_title_live">Трансляция кадров vercel-cam активна</string>
+    <string name="notification_action_stop">Остановить</string>
+    <string name="permission_camera_rationale">Доступ к камере нужен для обнаружения всех объективов вашего устройства и отправки кадров на Vercel.</string>
+    <string name="permission_grant_button">Разрешить доступ к камере</string>
+    <string name="tab_studio">Студия</string>
+    <string name="tab_vercel">Vercel</string>
+    <string name="tab_lenses">Камеры</string>
+</resources>
