@@ -274,7 +274,7 @@ fun NoteCastApp(
                             state = state,
                             strings = strings,
                             onAttachPreview = viewModel::attachPreview,
-                            onDetachPreview = viewModel::detachPreview,
+                            onDetachPreview = { tv -> viewModel.detachPreview(tv) },
                             onSelectMode = viewModel::selectBroadcastMode,
                             onSelectLens = viewModel::selectLens,
                             onToggleBroadcast = viewModel::toggleBroadcast,

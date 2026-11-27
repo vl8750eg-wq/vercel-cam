@@ -14,13 +14,17 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.display.DisplayManager
 import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Size
+import android.view.Display
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import android.view.WindowManager
 import com.example.model.CameraFacing
 import com.example.model.CameraLensInfo
@@ -61,8 +65,12 @@ class Camera2SlideshowEngine(private val context: Context) {
     private var imageReader: ImageReader? = null
     private var previewSurface: Surface? = null
     private var attachedTextureView: TextureView? = null
+    private var layoutChangeListener: View.OnLayoutChangeListener? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var currentLens: CameraLensInfo? = null
+    private var currentCharacteristics: CameraCharacteristics? = null
     private var currentPreset: SlideshowQualityPreset = SlideshowQualityPreset.HD_720
     private var torchEnabled: Boolean = false
     private var mirrorFront: Boolean = true
@@ -70,7 +78,6 @@ class Camera2SlideshowEngine(private val context: Context) {
     private var captureSize: Size = Size(1280, 720)
     private var supportedAfMode: Int = CameraMetadata.CONTROL_AF_MODE_OFF
     private var supportedAeMode: Int = CameraMetadata.CONTROL_AE_MODE_ON
-    private var cachedJpegOrientation: Int = 90
     private var usePhysicalOutputRouting: Boolean = true
 
     private var pendingCaptureDeferred: CompletableDeferred<Result<CapturedJpegFrame>>? = null
@@ -83,31 +90,55 @@ class Camera2SlideshowEngine(private val context: Context) {
 
     fun attachTextureView(textureView: TextureView) {
         if (attachedTextureView === textureView) {
+            if (textureView.isAvailable && textureView.width > 0 && textureView.height > 0) {
+                configurePreviewTransform(textureView, textureView.width, textureView.height)
+            }
             if (textureView.isAvailable && previewSurface == null && currentLens != null) {
                 recreateSessionWithTexture(textureView)
             }
             return
         }
 
+        detachCurrentListenersOnly()
         attachedTextureView = textureView
+        registerDisplayListener()
+
+        val lcl = View.OnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
+            val tv = v as? TextureView ?: return@OnLayoutChangeListener
+            val w = right - left
+            val h = bottom - top
+            if (tv.isAvailable && w > 0 && h > 0) {
+                configurePreviewTransform(tv, w, h)
+            }
+        }
+        layoutChangeListener = lcl
+        textureView.addOnLayoutChangeListener(lcl)
+
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                if (attachedTextureView !== textureView) return
                 configurePreviewTransform(textureView, width, height)
                 recreateSessionWithTexture(textureView)
             }
 
             override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                if (attachedTextureView !== textureView) return
                 configurePreviewTransform(textureView, width, height)
             }
 
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                previewSurface?.release()
-                previewSurface = null
-                attachedTextureView = null
-                if (cameraDevice != null) {
-                    scope.launch {
-                        cameraMutex.withLock {
-                            rebuildSessionOnly()
+                if (attachedTextureView === textureView) {
+                    detachCurrentListenersOnly()
+                    attachedTextureView = null
+                    previewSurface?.release()
+                    previewSurface = null
+                    if (cameraDevice != null) {
+                        scope.launch {
+                            cameraMutex.withLock {
+                                if (attachedTextureView == null) {
+                                    rebuildSessionOnly()
+                                }
+                            }
                         }
                     }
                 }
@@ -123,18 +154,55 @@ class Camera2SlideshowEngine(private val context: Context) {
         }
     }
 
-    fun detachTextureView() {
-        attachedTextureView?.surfaceTextureListener = null
+    fun detachTextureView(textureView: TextureView? = null) {
+        val current = attachedTextureView ?: return
+        if (textureView != null && current !== textureView) return
+        detachCurrentListenersOnly()
+        current.surfaceTextureListener = null
         attachedTextureView = null
         previewSurface?.release()
         previewSurface = null
         if (cameraDevice != null) {
             scope.launch {
                 cameraMutex.withLock {
-                    rebuildSessionOnly()
+                    if (attachedTextureView == null) {
+                        rebuildSessionOnly()
+                    }
                 }
             }
         }
+    }
+
+    private fun detachCurrentListenersOnly() {
+        layoutChangeListener?.let { listener ->
+            attachedTextureView?.removeOnLayoutChangeListener(listener)
+        }
+        layoutChangeListener = null
+        unregisterDisplayListener()
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListener != null) return
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                val tv = attachedTextureView ?: return
+                if (tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                    configurePreviewTransform(tv, tv.width, tv.height)
+                }
+            }
+        }
+        displayListener = listener
+        dm.registerDisplayListener(listener, mainHandler)
+    }
+
+    private fun unregisterDisplayListener() {
+        val listener = displayListener ?: return
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        dm?.unregisterDisplayListener(listener)
+        displayListener = null
     }
 
     suspend fun openCamera(
@@ -255,7 +323,7 @@ class Camera2SlideshowEngine(private val context: Context) {
         pendingCaptureDeferred?.cancel()
         pendingCaptureDeferred = deferred
 
-        val jpegOrientation = cachedJpegOrientation
+        val jpegOrientation = computeJpegOrientation(currentCharacteristics, getDisplayRotation())
         val submitted = runCatching {
             val builder = device.createCaptureRequest(template).apply {
                 addTarget(reader.surface)
@@ -284,6 +352,7 @@ class Camera2SlideshowEngine(private val context: Context) {
     }
 
     fun releaseAll() {
+        unregisterDisplayListener()
         scope.launch {
             cameraMutex.withLock {
                 closeCameraInternal()
@@ -296,11 +365,15 @@ class Camera2SlideshowEngine(private val context: Context) {
         scope.launch {
             cameraMutex.withLock {
                 if (cameraDevice == null) return@withLock
+                if (attachedTextureView !== textureView) return@withLock
                 val st = textureView.surfaceTexture ?: return@withLock
                 st.setDefaultBufferSize(previewSize.width, previewSize.height)
                 previewSurface?.release()
                 previewSurface = Surface(st)
                 rebuildSessionOnly()
+                if (textureView.width > 0 && textureView.height > 0) {
+                    configurePreviewTransform(textureView, textureView.width, textureView.height)
+                }
             }
         }
     }
@@ -322,9 +395,9 @@ class Camera2SlideshowEngine(private val context: Context) {
             return Result.failure(IllegalStateException("Camera #${lens.cameraId} unavailable"))
         }
 
+        currentCharacteristics = chars
         supportedAfMode = chooseSupportedAfMode(chars)
         supportedAeMode = chooseSupportedAeMode(chars)
-        cachedJpegOrientation = computeJpegOrientation(chars, getDisplayRotation())
 
         val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val jpegSizes = streamMap?.getOutputSizes(ImageFormat.JPEG).orEmpty()
@@ -651,6 +724,9 @@ class Camera2SlideshowEngine(private val context: Context) {
             )
             matrix.postScale(scale, scale, centerX, centerY)
             matrix.postRotate((90 * (rotation - 2)).toFloat(), centerX, centerY)
+            if (currentLens?.facing == CameraFacing.FRONT && mirrorFront) {
+                matrix.postScale(-1f, 1f, centerX, centerY)
+            }
         } else {
             val previewRatio = previewSize.height.toFloat() / previewSize.width.toFloat()
             val viewRatio = viewWidth.toFloat() / viewHeight.toFloat()
@@ -673,6 +749,9 @@ class Camera2SlideshowEngine(private val context: Context) {
     }
 
     private fun getDisplayRotation(): Int {
+        attachedTextureView?.display?.rotation?.let { return it }
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation?.let { return it }
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         @Suppress("DEPRECATION")
         return wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0

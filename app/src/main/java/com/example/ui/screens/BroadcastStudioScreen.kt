@@ -91,7 +91,7 @@ fun BroadcastStudioScreen(
     state: StudioUiState,
     strings: AppStrings,
     onAttachPreview: (TextureView) -> Unit,
-    onDetachPreview: () -> Unit,
+    onDetachPreview: (TextureView?) -> Unit,
     onSelectMode: (BroadcastMode) -> Unit,
     onSelectLens: (CameraLensInfo) -> Unit,
     onToggleBroadcast: () -> Unit,
@@ -124,20 +124,23 @@ fun BroadcastStudioScreen(
     ) {
         if (state.hasCameraPermission) {
             key("camera2_texture") {
+                val textureHolder = androidx.compose.runtime.remember { arrayOfNulls<TextureView>(1) }
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         TextureView(ctx).also { tv ->
+                            textureHolder[0] = tv
                             onAttachPreview(tv)
                         }
                     },
                     update = { view ->
+                        textureHolder[0] = view
                         onAttachPreview(view)
                     }
                 )
                 DisposableEffect(Unit) {
                     onDispose {
-                        onDetachPreview()
+                        onDetachPreview(textureHolder[0])
                     }
                 }
             }

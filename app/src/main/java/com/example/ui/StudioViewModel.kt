@@ -127,8 +127,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         cameraEngine.attachTextureView(textureView)
     }
 
-    fun detachPreview() {
-        cameraEngine.detachTextureView()
+    fun detachPreview(textureView: TextureView? = null) {
+        cameraEngine.detachTextureView(textureView)
     }
 
     fun selectBroadcastMode(mode: BroadcastMode) {
